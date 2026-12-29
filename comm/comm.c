@@ -4,22 +4,29 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #pragma comment(lib, "ws2_32.lib")
 
-#define SOCKET_PORT 12345
 #define SOCKET_ADDR "127.0.0.1"
-
+// All limits include the trailing NUL that terminates one message.
+#define MESSAGE_BUFFER_SIZE (1024 * 1024)
 #define SHARED_BUFFER_SIZE 1024
 #define SHARED_WAIT_MS 15000
+#define MAILSLOT_WAIT_MS 15000
+
+// The regression tests use a private loopback port and per-process object names.
+#ifndef COMM_ENDPOINTS_DEFINED
+#define SOCKET_PORT 12345
+#define SOCKET_BIND_ADDR INADDR_ANY
 #define SHARED_MEM_NAME L"Local\\MySharedMemory"
 #define SHARED_MUTEX_NAME L"Local\\MySharedMemoryMutex"
 #define SHARED_EVENT_NAME L"Local\\MySharedMemoryReady"
 
 #define PIPE_NAME L"\\\\.\\pipe\\MyPipe"
 #define MAILSLOT_NAME L"\\\\.\\mailslot\\MyMailSlot"
-#define MAILSLOT_WAIT_MS 15000
+#endif
 
 static int PrintWin32ErrorCode(const char* message, DWORD code) {
     fprintf(stderr, "%s: %lu\n", message, code);
@@ -35,6 +42,69 @@ static int PrintSocketError(const char* message) {
     return 1;
 }
 
+static DWORD MessageSize(const char* message, size_t capacity) {
+    if (message == NULL) {
+        fprintf(stderr, "Message must not be NULL.\n");
+        return 0;
+    }
+    size_t length = strnlen(message, capacity);
+    if (length == capacity) {
+        fprintf(stderr, "Message too long. Maximum payload: %zu bytes.\n", capacity - 1);
+        return 0;
+    }
+    return (DWORD)length + 1;
+}
+
+// TCP and byte-mode pipes may deliver the terminating NUL in a later read.
+static int ReceiveStreamMessage(SOCKET client, HANDLE pipe) {
+    DWORD used = 0;
+    int result = 1;
+    char* buffer = malloc(MESSAGE_BUFFER_SIZE);
+    if (buffer == NULL) {
+        fprintf(stderr, "Could not allocate message buffer.\n");
+        return 1;
+    }
+
+    while (used < MESSAGE_BUFFER_SIZE) {
+        DWORD count;
+        if (client != INVALID_SOCKET) {
+            int received = recv(client, buffer + used, (int)(MESSAGE_BUFFER_SIZE - used), 0);
+            if (received == SOCKET_ERROR) {
+                result = PrintSocketError("recv failed");
+                goto cleanup;
+            }
+            count = (DWORD)received;
+        }
+        else if (!ReadFile(pipe, buffer + used, MESSAGE_BUFFER_SIZE - used, &count, NULL)) {
+            result = PrintWin32Error("ReadFile failed");
+            goto cleanup;
+        }
+        if (count == 0) {
+            fprintf(stderr, "Connection closed before the message terminator.\n");
+            goto cleanup;
+        }
+
+        const char* end = memchr(buffer + used, '\0', count);
+        if (end != NULL) {
+            if (client != INVALID_SOCKET) {
+                printf("Bytes received: %zu\n", (size_t)(end - buffer) + 1);
+                printf("Message: %s\n", buffer);
+            }
+            else {
+                printf("Received message: %s\n", buffer);
+            }
+            result = 0;
+            goto cleanup;
+        }
+        used += count;
+    }
+    fprintf(stderr, "Message too long or missing terminator.\n");
+
+cleanup:
+    free(buffer);
+    return result;
+}
+
 // Socket Communication Functions
 int StartSocketSender(const char* message) {
     int result = 1;
@@ -42,6 +112,11 @@ int StartSocketSender(const char* message) {
     SOCKET connectSocket = INVALID_SOCKET;
     struct sockaddr_in serverAddr;
     int iResult;
+    DWORD size = MessageSize(message, MESSAGE_BUFFER_SIZE);
+    DWORD sent = 0;
+    if (size == 0) {
+        return 1;
+    }
 
     iResult = WSAStartup(MAKEWORD(2, 2), &wsaData);
     if (iResult != 0) {
@@ -70,13 +145,20 @@ int StartSocketSender(const char* message) {
         goto cleanup;
     }
 
-    iResult = send(connectSocket, message, (int)strlen(message) + 1, 0);
-    if (iResult == SOCKET_ERROR) {
-        result = PrintSocketError("send failed");
-        goto cleanup;
+    while (sent < size) {
+        iResult = send(connectSocket, message + sent, (int)(size - sent), 0);
+        if (iResult == SOCKET_ERROR) {
+            result = PrintSocketError("send failed");
+            goto cleanup;
+        }
+        if (iResult == 0) {
+            fprintf(stderr, "send made no progress.\n");
+            goto cleanup;
+        }
+        sent += (DWORD)iResult;
     }
 
-    printf("Bytes sent: %d\n", iResult);
+    printf("Bytes sent: %lu\n", sent);
     result = 0;
 
 cleanup:
@@ -94,7 +176,6 @@ int StartSocketReceiver() {
     SOCKET clientSocket = INVALID_SOCKET;
     struct sockaddr_in serverAddr;
     int iResult;
-    char recvbuf[SHARED_BUFFER_SIZE];
 
     iResult = WSAStartup(MAKEWORD(2, 2), &wsaData);
     if (iResult != 0) {
@@ -110,7 +191,7 @@ int StartSocketReceiver() {
 
     memset(&serverAddr, 0, sizeof(serverAddr));
     serverAddr.sin_family = AF_INET;
-    serverAddr.sin_addr.s_addr = INADDR_ANY;
+    serverAddr.sin_addr.s_addr = SOCKET_BIND_ADDR;
     serverAddr.sin_port = htons(SOCKET_PORT);
 
     iResult = bind(listenSocket, (SOCKADDR*)&serverAddr, sizeof(serverAddr));
@@ -131,25 +212,7 @@ int StartSocketReceiver() {
         goto cleanup;
     }
 
-    iResult = recv(clientSocket, recvbuf, (int)sizeof(recvbuf), 0);
-    if (iResult > 0) {
-        if (iResult >= (int)sizeof(recvbuf)) {
-            recvbuf[sizeof(recvbuf) - 1] = '\0';
-        }
-        else {
-            recvbuf[iResult] = '\0';
-        }
-        printf("Bytes received: %d\n", iResult);
-        printf("Message: %s\n", recvbuf);
-        result = 0;
-    }
-    else if (iResult == 0) {
-        printf("Connection closing...\n");
-        result = 0;
-    }
-    else {
-        result = PrintSocketError("recv failed");
-    }
+    result = ReceiveStreamMessage(clientSocket, INVALID_HANDLE_VALUE);
 
 cleanup:
     if (clientSocket != INVALID_SOCKET) {
@@ -171,33 +234,37 @@ int StartSharedMemorySender(const char* message) {
     LPVOID lpBase = NULL;
     DWORD waitResult;
     BOOL hasLock = FALSE;
-    size_t len;
+    DWORD size = MessageSize(message, SHARED_BUFFER_SIZE);
+    if (size == 0) {
+        return 1;
+    }
 
-    hMutex = CreateMutexW(NULL, FALSE, SHARED_MUTEX_NAME);
+    // Only the receiver keeps these objects alive after a send completes.
+    hMutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, SHARED_MUTEX_NAME);
     if (hMutex == NULL) {
-        return PrintWin32Error("CreateMutex failed");
+        return PrintWin32Error("OpenMutex failed. Start the shared memory receiver first");
     }
 
-    hMapFile = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, SHARED_BUFFER_SIZE, SHARED_MEM_NAME);
+    hMapFile = OpenFileMappingW(FILE_MAP_WRITE, FALSE, SHARED_MEM_NAME);
     if (hMapFile == NULL) {
-        result = PrintWin32Error("CreateFileMapping failed");
+        result = PrintWin32Error("OpenFileMapping failed");
         goto cleanup;
     }
 
-    hEvent = CreateEventW(NULL, TRUE, FALSE, SHARED_EVENT_NAME);
+    hEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, SHARED_EVENT_NAME);
     if (hEvent == NULL) {
-        result = PrintWin32Error("CreateEvent failed");
+        result = PrintWin32Error("OpenEvent failed");
         goto cleanup;
     }
 
-    lpBase = MapViewOfFile(hMapFile, FILE_MAP_ALL_ACCESS, 0, 0, SHARED_BUFFER_SIZE);
+    lpBase = MapViewOfFile(hMapFile, FILE_MAP_WRITE, 0, 0, SHARED_BUFFER_SIZE);
     if (lpBase == NULL) {
         result = PrintWin32Error("MapViewOfFile failed");
         goto cleanup;
     }
 
     waitResult = WaitForSingleObject(hMutex, SHARED_WAIT_MS);
-    if (waitResult != WAIT_OBJECT_0) {
+    if (waitResult != WAIT_OBJECT_0 && waitResult != WAIT_ABANDONED) {
         if (waitResult == WAIT_TIMEOUT) {
             fprintf(stderr, "WaitForSingleObject (mutex) timed out.\n");
         }
@@ -213,12 +280,7 @@ int StartSharedMemorySender(const char* message) {
         goto cleanup;
     }
 
-    len = strlen(message);
-    if (len >= SHARED_BUFFER_SIZE) {
-        len = SHARED_BUFFER_SIZE - 1;
-    }
-    memcpy(lpBase, message, len);
-    ((char*)lpBase)[len] = '\0';
+    memcpy(lpBase, message, size);
 
     if (!SetEvent(hEvent)) {
         result = PrintWin32Error("SetEvent failed");
@@ -290,6 +352,11 @@ int StartSharedMemoryReceiver() {
     }
 
     waitResult = WaitForSingleObject(hMutex, SHARED_WAIT_MS);
+    if (waitResult == WAIT_ABANDONED) {
+        hasLock = TRUE;
+        fprintf(stderr, "Shared memory writer exited before releasing its lock.\n");
+        goto cleanup;
+    }
     if (waitResult != WAIT_OBJECT_0) {
         if (waitResult == WAIT_TIMEOUT) {
             fprintf(stderr, "WaitForSingleObject (mutex) timed out.\n");
@@ -301,13 +368,16 @@ int StartSharedMemoryReceiver() {
     }
     hasLock = TRUE;
 
-    printf("Received message: %s\n", (char*)lpBase);
-
     if (!ResetEvent(hEvent)) {
         result = PrintWin32Error("ResetEvent failed");
         goto cleanup;
     }
 
+    if (memchr(lpBase, '\0', SHARED_BUFFER_SIZE) == NULL) {
+        fprintf(stderr, "Shared memory message is missing its terminator.\n");
+        goto cleanup;
+    }
+    printf("Received message: %s\n", (char*)lpBase);
     result = 0;
 
 cleanup:
@@ -333,6 +403,11 @@ cleanup:
 int StartPipeSender(const char* message) {
     HANDLE hPipe = INVALID_HANDLE_VALUE;
     DWORD bytesWritten;
+    DWORD size = MessageSize(message, MESSAGE_BUFFER_SIZE);
+    DWORD sent = 0;
+    if (size == 0) {
+        return 1;
+    }
 
     if (!WaitNamedPipeW(PIPE_NAME, SHARED_WAIT_MS)) {
         return PrintWin32Error("WaitNamedPipe failed");
@@ -343,9 +418,18 @@ int StartPipeSender(const char* message) {
         return PrintWin32Error("CreateFile failed");
     }
 
-    if (!WriteFile(hPipe, message, (DWORD)strlen(message) + 1, &bytesWritten, NULL)) {
-        CloseHandle(hPipe);
-        return PrintWin32Error("WriteFile failed");
+    while (sent < size) {
+        if (!WriteFile(hPipe, message + sent, size - sent, &bytesWritten, NULL)) {
+            DWORD error = GetLastError();
+            CloseHandle(hPipe);
+            return PrintWin32ErrorCode("WriteFile failed", error);
+        }
+        if (bytesWritten == 0) {
+            fprintf(stderr, "WriteFile made no progress.\n");
+            CloseHandle(hPipe);
+            return 1;
+        }
+        sent += bytesWritten;
     }
 
     printf("Message sent successfully.\n");
@@ -356,8 +440,6 @@ int StartPipeSender(const char* message) {
 int StartPipeReceiver() {
     HANDLE hPipe = INVALID_HANDLE_VALUE;
     BOOL success;
-    DWORD bytesRead = 0;
-    char buffer[512];
 
     hPipe = CreateNamedPipeW(
         PIPE_NAME,
@@ -381,20 +463,17 @@ int StartPipeReceiver() {
         }
     }
 
-    success = ReadFile(hPipe, buffer, sizeof(buffer) - 1, &bytesRead, NULL);
-    if (!success) {
-        CloseHandle(hPipe);
-        return PrintWin32Error("ReadFile failed");
-    }
-
-    buffer[bytesRead] = '\0';
-    printf("Received message: %s\n", buffer);
+    int result = ReceiveStreamMessage(INVALID_SOCKET, hPipe);
     CloseHandle(hPipe);
-    return 0;
+    return result;
 }
 
 // Mailslot Communication Functions
 int StartMailslotSender(const char* message) {
+    DWORD size = MessageSize(message, MESSAGE_BUFFER_SIZE);
+    if (size == 0) {
+        return 1;
+    }
     HANDLE hQueue = CreateFileW(MAILSLOT_NAME, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD bytesWritten;
 
@@ -402,9 +481,16 @@ int StartMailslotSender(const char* message) {
         return PrintWin32Error("CreateFile (Mailslot Sender) failed");
     }
 
-    if (!WriteFile(hQueue, message, (DWORD)strlen(message) + 1, &bytesWritten, NULL)) {
+    // A second WriteFile would create a separate mailslot message.
+    if (!WriteFile(hQueue, message, size, &bytesWritten, NULL)) {
+        DWORD error = GetLastError();
         CloseHandle(hQueue);
-        return PrintWin32Error("WriteFile (Mailslot Sender) failed");
+        return PrintWin32ErrorCode("WriteFile (Mailslot Sender) failed", error);
+    }
+    if (bytesWritten != size) {
+        fprintf(stderr, "Incomplete mailslot write.\n");
+        CloseHandle(hQueue);
+        return 1;
     }
 
     printf("Message sent successfully. %lu bytes written.\n", bytesWritten);
@@ -415,29 +501,36 @@ int StartMailslotSender(const char* message) {
 
 int StartMailslotReceiver() {
     HANDLE hMailSlot = INVALID_HANDLE_VALUE;
-    char buffer[512];
     DWORD bytesRead = 0;
-    BOOL success;
+    int result = 1;
 
-    hMailSlot = CreateMailslotW(MAILSLOT_NAME, 0, MAILSLOT_WAIT_MS, NULL);
+    hMailSlot = CreateMailslotW(MAILSLOT_NAME, MESSAGE_BUFFER_SIZE, MAILSLOT_WAIT_MS, NULL);
     if (hMailSlot == INVALID_HANDLE_VALUE) {
         return PrintWin32Error("CreateMailslot failed");
     }
 
-    success = ReadFile(hMailSlot, buffer, sizeof(buffer) - 1, &bytesRead, NULL);
-    if (!success) {
+    char* buffer = malloc(MESSAGE_BUFFER_SIZE);
+    if (buffer == NULL) {
+        fprintf(stderr, "Could not allocate message buffer.\n");
+    }
+    else if (!ReadFile(hMailSlot, buffer, MESSAGE_BUFFER_SIZE, &bytesRead, NULL)) {
         DWORD lastError = GetLastError();
-        CloseHandle(hMailSlot);
         if (lastError == ERROR_SEM_TIMEOUT) {
             fprintf(stderr, "Mailslot receive timed out. Start sender and retry.\n");
-            return 1;
         }
-        return PrintWin32ErrorCode("ReadFile (Mailslot Receiver) failed", lastError);
+        else {
+            result = PrintWin32ErrorCode("ReadFile (Mailslot Receiver) failed", lastError);
+        }
+    }
+    else if (bytesRead == 0 || memchr(buffer, '\0', bytesRead) != buffer + bytesRead - 1) {
+        fprintf(stderr, "Mailslot message has an invalid or missing terminator.\n");
+    }
+    else {
+        printf("Received message: %s\n", buffer);
+        result = 0;
     }
 
-    buffer[bytesRead] = '\0';
-    printf("Received message: %s\n", buffer);
-
+    free(buffer);
     CloseHandle(hMailSlot);
-    return 0;
+    return result;
 }

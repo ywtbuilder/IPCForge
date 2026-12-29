@@ -22,6 +22,9 @@ int main() {
         std::cout << "Enter your choice: ";
 
         if (!(std::cin >> choice)) {
+            if (std::cin.eof() || std::cin.bad()) {
+                break;
+            }
             std::cin.clear();
             std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
             std::cerr << "Invalid input. Please enter a number from 1 to 5.\n";
@@ -33,10 +36,16 @@ int main() {
             std::cout << "Exiting sender program.\n";
             break;
         }
+        if (choice < 1 || choice > 4) {
+            std::cerr << "Invalid choice. Please try again.\n";
+            continue;
+        }
 
         std::string message;
         std::cout << "Enter message: ";
-        std::getline(std::cin, message);
+        if (!std::getline(std::cin, message)) {
+            break;
+        }
 
         int result = 0;
         switch (choice) {
@@ -52,9 +61,6 @@ int main() {
         case 4:
             result = StartMailslotSender(message.c_str());
             break;
-        default:
-            std::cerr << "Invalid choice. Please try again.\n";
-            continue;
         }
 
         if (result != 0) {

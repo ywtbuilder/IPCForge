@@ -21,6 +21,9 @@ int main() {
         std::cout << "Enter your choice: ";
 
         if (!(std::cin >> choice)) {
+            if (std::cin.eof() || std::cin.bad()) {
+                break;
+            }
             std::cin.clear();
             std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
             std::cerr << "Invalid input. Please enter a number from 1 to 5.\n";

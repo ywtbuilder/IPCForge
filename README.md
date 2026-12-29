@@ -67,7 +67,7 @@ Windows 系统编程课程中，Socket、共享内存、命名管道、邮件槽
 
 因此本项目将四种机制统一封装进 `comm.lib` 静态库，通过同一套 Sender/Receiver 二进制框架暴露交互菜单，使得"在同一个会话内切换机制、发同一条消息"成为可能，差异清晰可见。
 
-最终实现四种机制 100% 可运行（Debug|x64 构建零错误），共享内存引入命名事件 + 互斥同步后消除竞态，命名管道处理 `ERROR_PIPE_CONNECTED` 边界，邮件槽避免无限阻塞，每种机制非法输入后均可返回菜单。
+四种机制每轮发送一条文本消息。接收端先选择机制并等待，发送端随后选择相同机制。菜单遇到非法输入会提示重试，输入流结束时退出。
 
 ### 适用场景
 
@@ -87,8 +87,8 @@ Windows 系统编程课程中，Socket、共享内存、命名管道、邮件槽
 | IPC | Inter-Process Communication，进程间通信 | 本项目实现四种 Windows IPC |
 | Mailslot | 邮件槽，Windows 单向广播无连接机制 | 不保证可靠，支持局域网广播 |
 | Named Pipe | 命名管道，有序半双工字节流 | 支持同机父子/无关进程 |
-| Shared Memory | 共享内存，同机最快 IPC | 需配合同步原语避免竞态 |
-| CRITICAL_SECTION / Named Event | Windows 同步原语 | 用于共享内存读写保护 |
+| Shared Memory | 同机进程共享一块内存映射 | 本例只保留一个消息槽 |
+| Named Mutex / Named Event | Windows 同步原语 | 互斥量保护读写，事件通知接收端 |
 | comm.lib | 本项目抽离的通信静态库 | 四机制实现均在此库中 |
 
 ---
@@ -139,23 +139,26 @@ Build → Build Solution（或 Ctrl+Shift+B）
 
 ### 功能列表
 
-- [x] **Socket 通信**：基于 Winsock2 的 TCP 连接，支持跨主机通信
-- [x] **共享内存通信**：零拷贝最高吞吐，通过命名事件 + 互斥量消除竞态与空读
-- [x] **命名管道通信**：有序半双工通信，正确处理 `ERROR_PIPE_CONNECTED` 边界情况
-- [x] **邮件槽通信**：单向广播，接收一条消息后返回菜单（无无限阻塞）
+- [x] **Socket 通信**使用 Winsock2 TCP，发送端默认连接 `127.0.0.1:12345`，接收端监听所有 IPv4 接口。
+- [x] **共享内存通信**使用命名事件和互斥量。发送端打开接收端创建的对象，未找到时报告失败。
+- [x] **命名管道通信**按字节流收发，处理 `ERROR_PIPE_CONNECTED` 和分段读写。
+- [x] **邮件槽通信**每次完整写入一条本机消息，接收等待上限为 15 秒。
 - [x] **统一交互菜单**：Sender / Receiver 均通过菜单选择机制，每轮通信后可重新选择
 - [x] **静态库抽离**：四机制实现封装在 `comm.lib`，主程序与通信逻辑完全解耦
 - [ ] **跨主机共享内存**（规划中）：演示远程 IPC 方案选型
 - [ ] **性能基准测试**（规划中）：量化四机制吞吐与延迟差异
 
-### 技术亮点与量化证据
+### 消息边界
 
-| 技术维度 | 指标 | 本项目结果 | 业界基线/对比 | 采用方案 |
-|----------|------|-----------|--------------|----------|
-| 四机制可运行率 | 每机制至少 3 轮成功收发 | 100% | — | 独立 comm.lib 统一维护 |
-| 构建成功率 | Debug\|x64 零错误 | 100% | — | MSVC v143 工具链 |
-| 竞态消除 | 共享内存读写稳定性 | 无空读/数据乱序 | 无同步时约 30% 概率空读 | 命名事件 + 互斥量 |
-| 异常恢复能力 | 非法菜单输入后可恢复 | ✅ 返回菜单 | — | 输入校验 + 循环结构 |
+四种机制都允许空字符串，以一个 NUL 字节标记文本结束。下面的上限以字节计，已扣除结束符。超过上限时发送端返回失败，接收端仍可等待下一条有效消息。
+
+| 机制 | 最大文本长度 | 接收规则 |
+|------|-------------:|----------|
+| TCP、命名管道 | 1,048,575 字节 | 循环读取至首个 NUL。提前断开或缓冲区已满仍无 NUL 时报告失败 |
+| 共享内存 | 1,023 字节 | 只在 1,024 字节映射内查找 NUL，等待写入事件最多 15 秒 |
+| 本机邮件槽 | 1,048,575 字节 | 单次读取完整消息并检查末尾的 NUL |
+
+这些限制适用于通信库。控制台输入长度还受终端和编码影响。共享内存只有一个消息槽，每轮应等待接收端读完再发送下一条。TCP 和命名管道等待连接及读取时没有设置超时。
 
 ---
 
@@ -201,7 +204,7 @@ graph TB
 | `Test_v3/receiver.cpp` | 接收端主程序，交互菜单 + 调用 comm 库 | 用户选择 / 接收消息 | `comm.h`、`comm.lib` |
 | `comm/comm.c` | 四机制通信实现（核心逻辑） | IPC 操作 / 消息收发 | Win32 API、Winsock2 |
 | `comm/comm.h` | 通信库对外接口头文件 | 函数声明 | — |
-| `StaticLib1/` | comm 静态库项目（构建 comm.lib） | 源码编译 | `comm.c` |
+| `comm/comm.vcxproj` | 解决方案引用的静态库项目 | 构建 `comm.lib` | `comm/comm.c` |
 
 ### 关键流程图
 
@@ -219,7 +222,7 @@ sequenceDiagram
     User->>S: 启动，选择机制 2，输入消息
     S->>SHM: AcquireMutex → 写入消息 → SetEvent(写入完成)
     SHM-->>R: WaitForSingleObject 唤醒
-    R->>SHM: AcquireMutex → 读取消息 → SetEvent(读取完成)
+    R->>SHM: AcquireMutex → ResetEvent → 检查并读取消息
     R-->>User: 打印 "Received message: ..."
 ```
 
@@ -254,7 +257,10 @@ ywtbuilder-windows-ipc-demo/
 │   ├── comm.h                  # 对外接口头文件
 │   └── comm.vcxproj            # comm 库项目文件
 ├── StaticLib1/
-│   └── StaticLib1.vcxproj      # 构建 comm.lib 的静态库项目
+│   └── StaticLib1.vcxproj      # 历史项目，未加入 Test_v3.sln
+├── tests/
+│   ├── comm_test.c             # 四种机制的隔离收发测试
+│   └── menu_test.cpp           # 菜单输入与 EOF 测试
 ├── sender/
 │   ├── sender.cpp              # 发送端主程序
 │   └── sender.vcxproj          # Sender 项目文件
@@ -279,22 +285,30 @@ ywtbuilder-windows-ipc-demo/
 
 ### 构建注意事项
 
-- 必须使用 **`Debug | x64`** 配置，不支持 `Win32`（32位）构建
-- 若修改 `comm.c`，执行 **Rebuild Solution** 而非 Build（避免增量构建遗留旧 `.lib`）
-- `sender.vcxproj` 的附加包含目录应指向 `$(SolutionDir)comm`，如构建失败先检查此项
+- 解决方案提供 `Debug` 和 `Release` 的 `x64`、`x86` 配置，其中 `x86` 对应各项目的 `Win32` 平台。
+- 两个控制台项目都引用 `comm/comm.vcxproj`，附加包含目录为 `$(ProjectDir)..\comm`，附加库目录为 `$(OutDir)`。修改通信逻辑请编辑 `comm/comm.c`。
 
 ---
 
 ## 🧪 测试与质量
 
-**测试结果快照（最近一次）：**
+在仓库根目录打开 VS 2022 Developer PowerShell，可将两个独立测试编译到临时目录。测试直接包含被测源文件，菜单测试用桩函数隔离通信，无需先生成 `comm.lib`。
 
-| 类型 | 数量/指标 | 通过情况 | 备注 |
-|------|----------|--------|------|
-| 构建成功率 | Debug\|x64 | ✅ 零错误 | 三项目全部生成 |
-| 四机制可运行率 | 每机制 3 轮收发 | ✅ 100% | 均稳定输出期望内容 |
-| 共享内存竞态 | 连续 10 轮 | ✅ 无空读 | 命名事件同步生效 |
-| 异常输入恢复 | 非法菜单输入 | ✅ 返回菜单 | 四机制均验证 |
+```powershell
+$out = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+cl /nologo /std:c17 /Fo"$out\comm_test.obj" /Fe"$out\comm_test.exe" tests\comm_test.c ws2_32.lib
+if ($LASTEXITCODE) { throw 'comm_test build failed' }
+& "$out\comm_test.exe"
+if ($LASTEXITCODE) { throw 'comm_test failed' }
+cl /nologo /std:c++17 /EHsc /Icomm /Fo"$out\menu_test.obj" /Fe"$out\menu_test.exe" tests\menu_test.cpp /link /NODEFAULTLIB:comm.lib
+if ($LASTEXITCODE) { throw 'menu_test build failed' }
+& "$out\menu_test.exe"
+if ($LASTEXITCODE) { throw 'menu_test failed' }
+```
+
+- `comm_test.c` 使用临时回环端口和带进程号的 Win32 对象，逐字节比对空消息、长消息和上限消息。测试还会强制 TCP 和管道分段收发，检查超限、缺少结束符与接收端缺席的错误路径。
+- `menu_test.cpp` 检查两个菜单在输入结束、输入无效和发送端缺少消息时能否退出。
+- 错误路径会打印预期诊断，两项测试成功时分别输出 `PASS` 并返回 0。以上测试已用 Zig 0.13 的 `cc` 和 `c++` 在 Windows x86、x64 下通过。VS 工程构建和双窗口交互需单独验证。
 
 ---
 
@@ -304,7 +318,7 @@ ywtbuilder-windows-ipc-demo/
 
 **Q：`comm.h` 找不到，构建报 `C1083`？**
 
-确认打开的是 `Test_v3.sln`，切换为 `Debug|x64`，执行一次 **Rebuild Solution**。检查 `sender.vcxproj` / `Test_v3.vcxproj` 的"附加包含目录"是否为 `$(SolutionDir)comm`。
+确认打开的是 `Test_v3.sln`，检查 `sender.vcxproj` 和 `Test_v3.vcxproj` 的附加包含目录是否有 `$(ProjectDir)..\comm`。
 
 **Q：Receiver 长时间无输出（"卡住"）？**
 
@@ -312,14 +326,14 @@ ywtbuilder-windows-ipc-demo/
 
 **Q：切换机制后上一轮的消息残留？**
 
-每轮通信结束后选新机制时，确保两侧都重新选择。共享内存的内存映射在进程退出时释放，无需手动清理。
+每轮通信结束后，双方都要重新选择机制。共享内存映射会在所有相关句柄和视图关闭后释放。
 
 ### 错误排查速查表
 
 | 错误现象 | 可能原因 | 解决方法 |
 |----------|---------|---------|
-| `error C1083: cannot open 'comm.h'` | 包含目录未配置 | 检查项目属性 → 附加包含目录 → 添加 `$(SolutionDir)comm` |
-| `LNK1104: comm.lib not found` | comm.lib 未先构建 | 设置项目依赖，或先单独构建 StaticLib1 项目 |
+| `error C1083: cannot open 'comm.h'` | 包含目录未配置 | 检查项目属性 → 附加包含目录 → 添加 `$(ProjectDir)..\comm` |
+| `LNK1104: comm.lib not found` | 静态库未生成或平台不一致 | 检查对 `comm/comm.vcxproj` 的引用，按同一配置和平台重新生成解决方案 |
 | Socket 连接失败 / timeout | Receiver 未先启动 | 先启动 Receiver 选 1，再启动 Sender 选 1 |
 | 共享内存无输出（空读） | 缺少同步原语 | 当前实现已修复，若自行修改 comm.c 需保留事件/互斥逻辑 |
 | 命名管道 `ERROR_PIPE_BUSY` | 上一个连接未关闭 | 重启 Receiver，重新选择机制 3 |
